@@ -1,16 +1,17 @@
 name: CI
 
 # Los hooks cambian el comportamiento de todas las sesiones en todas las máquinas, así que se
-# tratan como código: lint y tests en cada PR y en cada push a main. La suite es offline y crea
-# repos git temporales; no toca nada de la máquina. El job `auto-merge` fusiona el PR por squash
-# solo si `hooks` pasa: mismo gate que en los repos de proyecto (repo privado en plan Free, sin
-# branch protection). Para retener un PR, draft.
+# tratan como código: lint y tests en cada PR. La suite es offline y crea repos git temporales;
+# no toca nada de la máquina. El último paso fusiona el PR por squash si todo lo anterior pasa:
+# mismo gate que en los repos de proyecto (repo privado en plan Free, sin branch protection).
+# Para retener un PR, draft.
+#
+# Una sola tarea, sin drafts ni push a main: GitHub cobra cada tarea redondeada al minuto y la
+# cuota de Actions (2.000 min/mes en plan Free) es de toda la cuenta.
 on:
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review]
-  push:
-    branches: [main]
   workflow_dispatch:
 
 concurrency:
@@ -18,18 +19,26 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  hooks:
-    name: Hooks (ruff + pytest)
+  ci:
+    name: CI (hooks y merge)
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          python-version: "3.12"
-      - run: pip install ruff pytest
-      - run: ruff check .
-      - run: ruff format --check hooks
-      - run: pytest -q hooks/tests
+          # Sin dejar el token (que puede escribir en el repo) en .git/config mientras corre el
+          # código del PR. El merge usa GH_TOKEN aparte.
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.12.17"
+      - run: uvx ruff check .
+      - run: uvx ruff format --check hooks
+      - run: uvx --python 3.12 pytest -q hooks/tests
       # Las versiones de las actions de los workflows y de la plantilla tienen que existir: la
       # plantilla llevó `setup-uv@v10`, que no existe, y el hook que lo detecta solo salta al
       # editar el fichero. Se pasa cada fichero por ese mismo hook y falla si dice algo.
@@ -39,26 +48,24 @@ jobs:
         run: |
           status=0
           for f in $(git ls-files '*.github/workflows/*.yml' '*.github/workflows/*.yaml'); do
-            out=$(printf '{"tool_input":{"file_path":"%s"}}' "$f" | python hooks/check-action-refs.py)
+            out=$(printf '{"tool_input":{"file_path":"%s"}}' "$f" | python3 hooks/check-action-refs.py)
             if [ -n "$out" ]; then echo "$f: $out"; status=1; fi
           done
           exit $status
 
-  auto-merge:
-    name: Auto-merge on green
-    needs: [hooks]
-    if: >-
-      github.event_name == 'pull_request' &&
-      github.event.pull_request.draft == false
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      pull-requests: write
-    steps:
+      # --match-head-commit: solo se fusiona la cabeza que se acaba de probar.
       - name: Squash-merge the PR
+        if: github.event_name == 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: >-
-          gh pr merge "${{ github.event.pull_request.number }}"
-          --repo "${{ github.repository }}"
-          --squash --delete-branch
+        run: |
+          for i in 1 2 3; do
+            if gh pr merge "${{ github.event.pull_request.number }}" \
+                --repo "${{ github.repository }}" --squash --delete-branch \
+                --match-head-commit "${{ github.event.pull_request.head.sha }}"; then
+              exit 0
+            fi
+            echo "Intento $i fallido; reintento en 15 s por si main se ha movido."
+            sleep 15
+          done
+          exit 1

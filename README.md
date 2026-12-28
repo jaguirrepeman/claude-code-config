@@ -40,8 +40,7 @@ al final `~/.claude/machine.md`, y ese fichero es el `machines/*.md` que toque.
 | `settings/merge_guards.py` | (lo corren las tareas en la nube) | Fusiona las guardas de git y la lista `deny` en un `settings.json` sin hooks. Ver "Instalación" |
 | `settings/permissions.snippet.json` | fusionar en `~/.claude/settings.json` | Lista curada de permisos: `allow` para la lectura y el flujo diario de git y gh, `ask` para lo que tira trabajo no guardado, `deny` para lo que se salta el gate y los secretos |
 | `templates/project/` | copiar a la raíz de cada repo | Plantilla de `.claude/` para un repo: `settings.json`, regla por ruta de zonas calientes, `verify-command` y el trozo de `.gitignore`. Ver su README |
-| `templates/project/.claude/skills/pr-gate/` | `.claude/skills/pr-gate/` del repo | Skill que revisa cada PR antes del auto-merge con lo que un test genérico no ve en ese repo (zona caliente con su test, la app arranca, contratos). La ejecuta el job `review` del CI y su veredicto `block` para el merge. Se adapta la sección "Qué comprobar" |
-| `templates/project/.github/workflows/ci-gate.snippet.yml` | pegar en `ci.yml` del repo | Los jobs `review` y `auto-merge` del gate, y el `ready_for_review` del disparador. Sin el secreto `CLAUDE_CODE_OAUTH_TOKEN` el job `review` se salta y el gate son los tests |
+| `templates/project/.github/workflows/ci-gate.snippet.yml` | `.github/workflows/ci.yml` del repo | El CI entero en una sola tarea: gitleaks, qué cambia, tests y fusión por squash si todo pasa |
 | `docs/optimizacion-2026-09.md` | (solo lectura) | Auditoría de septiembre de 2026 de los cuatro repos: hallazgos con evidencia, recomendaciones contrastadas con la documentación oficial, qué se aplicó y qué queda pendiente de decidir |
 | `install.sh` | (solo este repo) | `sh install.sh` copia todo a `~/.claude`; `sh install.sh --check` dice qué difiere entre el repo y la máquina (drift) |
 | `ruff.toml` | (solo este repo) | Para que el hook de lint pase sobre los propios hooks al editarlos aquí |
@@ -153,53 +152,40 @@ del repo" al arrancar. Para comprobar que los hooks hacen lo que dicen, en este 
 ## Gate de auto-merge: nadie revisa a mano
 
 Decisión de 2026-09-18: en todos los repos propios, un PR se fusiona solo cuando su CI está en
-verde y nadie lo lee en el ordenador. Lo que tenga que comprobarse va en un test o en la skill
-`pr-gate` del repo, que ejecuta la GitHub Action de Claude como job `review` antes del
-`auto-merge`. Tres piezas, todas en `templates/project/`:
+verde y nadie lo lee en el ordenador. Lo que tenga que comprobarse va en un test. La receta está
+en `templates/project/.github/workflows/ci-gate.snippet.yml`:
 
+- **Una sola tarea, con la fusión como último paso** (2026-09-25). GitHub cobra cada tarea
+  redondeada al minuto y la cuota de Actions es de toda la cuenta: se agotó el 24-09-2026. Una
+  comprobación nueva va como paso antes de la fusión, no como tarea aparte.
 - **`ready_for_review` en el disparador.** GitHub no lo incluye por defecto: un PR abierto en
-  draft y marcado luego como listo no relanzaba el CI, y el `auto-merge` de la última ejecución
-  ya había decidido "saltar" viéndolo como draft. Así se quedaron PR en verde sin fusionarse en
-  finance e idealista_bot.
-- **Job `review`.** Ejecuta `/pr-gate` con `anthropics/claude-code-action@v1` autenticada con el
-  secreto `CLAUDE_CODE_OAUTH_TOKEN` (`claude setup-token` en local, y `gh secret set
-  CLAUDE_CODE_OAUTH_TOKEN` en cada repo). Sin el secreto, el paso se salta y el job pasa: el
-  gate se queda en los tests. La action falla con actores bot, así que dependabot no pasa por
-  Claude. La skill escribe `/tmp/pr-gate-verdict.json`; un paso posterior lo comenta en el PR y
-  falla el job solo con `verdict: block`. Sin veredicto (la revisión no terminó), pasa: la
-  revisión no puede dejar un repo atascado por un fallo suyo.
-- **`auto-merge` con `always()`.** Depende de `review`; como `review` se salta en dependabot y
-  un job saltado en `needs` saltaría también este, cada dependencia se comprueba una a una en
-  la condición. Al añadir un job de verificación hay que añadirlo a `needs` y a la condición.
+  draft y marcado luego como listo no relanzaba el CI, y se quedaba en verde sin fusionarse.
+- **`--match-head-commit` al fusionar.** Un push que llega mientras corre el CI no puede entrar
+  sin haber pasado por él.
+- **Rutas con `--no-renames` y `core.quotePath=false`.** El paso que decide si un PR es "solo
+  documentación" se saltaba los tests al mover código a `docs/` o con una ruta con tildes.
+- **`persist-credentials: false` en el checkout.** El token puede escribir en el repo y no tiene
+  por qué quedar en `.git/config` mientras corre el código del PR. finance va más allá y fusiona
+  desde otro workflow (`merge.yml`), en una máquina que no ha ejecutado nada del PR.
 
-Lo que la skill comprueba es distinto en cada repo y vive en el repo, no aquí: en finance, que
-un refactor no mueva un céntimo y que la API arranque; en atril, chordpro y aligner con su
-fixture y la cuenta única de Spotify; en idealista_bot, extractor y valoración con un anuncio
-concreto y que la API arranque; en koboannotations, que nada se borre en el almacén ni en
-Notion; en gymapp, sin tests, datos del usuario y RLS en Supabase.
+### La revisión con Claude en el CI se quitó
 
-### El secreto `CLAUDE_CODE_OAUTH_TOKEN` no se activa
-
-Decisión de 2026-09-24: el job `review` se queda en los cinco repos, pero sin el secreto, así
-que se salta y el gate son los tests. No se da de alta en ninguno. Por qué:
+Hubo un job `review` con una skill `pr-gate` por repo. El secreto que necesitaba
+(`CLAUDE_CODE_OAUTH_TOKEN`) se decidió no activarlo el 2026-09-24, y el job se quitó del CI de
+los repos porque saltárselo también gastaba minutos. Por qué no se activó:
 
 - **Revisaría el mismo que escribe.** Todo lo que llega a un PR lo ha escrito Claude, y la
   mirada en contexto limpio ya existe antes del push: `/refute` en zona caliente o en un diff
-  grande, `pre-push-verify` con la verificación del repo y el CI en verde. Otra pasada del mismo
-  modelo en el CI añade poco sobre eso.
+  grande, `pre-push-verify` con la verificación del repo y el CI en verde.
 - **No cubre lo único que no escribe Claude.** La action rechaza actores bot: los PR de
-  dependabot, los únicos que nadie ha leído, no pasan por la revisión. Para ellos el control
-  útil es el CI y el `ignore` de versiones mayores en `dependabot.yml`.
-- **Cuesta cuota y tiempo en cada PR.** Gasta de la suscripción por PR no-draft (hasta 40
-  turnos) y alarga el CI, para repos personales de una sola persona.
+  dependabot no pasan por la revisión. Para ellos el control útil es el CI y el `ignore` de
+  versiones mayores en `dependabot.yml`.
+- **Cuesta cuota y tiempo en cada PR**, para repos personales de una sola persona.
 - **Lo que protege de verdad son los tests.** En la zona caliente (finance: cifras de dinero)
   un test con cifra de referencia falla siempre; una revisión puede pasarlo por alto.
 
-No es un riesgo tenerlo ni quitarlo: el paso de Claude lleva `continue-on-error` y sin
-veredicto el job pasa, así que un token caducado o una suscripción cancelada no atascarían los
-PR. Si algún día se quiere, basta con dar de alta el secreto en el repo; no hay que tocar el
-`ci.yml`. Para retomarlo tendría que cambiar alguna de las razones de arriba (por ejemplo, que
-otra persona abra PR en estos repos).
+Para retomarla tendría que cambiar alguna de esas razones (por ejemplo, que otra persona abra PR
+en estos repos), y entonces en su propia tarea con permisos de solo lectura.
 
 ## Skills: criterio de admisión
 
